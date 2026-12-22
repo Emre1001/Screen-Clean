@@ -3,7 +3,7 @@
 //! Jede Instanz sendet alle 2 s ein kleines JSON an alle Broadcast-Adressen
 //! und meldet empfangene Beacons ans Frontend (`lan:peer`).
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -54,6 +54,24 @@ fn send(sock: &UdpSocket, payload: &Value) {
     }
 }
 
+/// Fremde Pakete: nur bekannte Felder in bekannter Länge weitergeben.
+fn clean(v: &Value, ip: &str) -> Option<Value> {
+    if v.get("app").and_then(Value::as_str) != Some(APP) {
+        return None;
+    }
+    let text = |k: &str, n: usize| v.get(k).and_then(Value::as_str).map(|s| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>());
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+    Some(json!({
+        "v": v.get("v").and_then(Value::as_u64).unwrap_or(1),
+        "id": text("id", 16)?,
+        "name": text("name", 32).unwrap_or_default(),
+        "os": text("os", 16).unwrap_or_default(),
+        "sharing": flag("sharing"),
+        "bye": flag("bye"),
+        "ip": ip,
+    }))
+}
+
 impl Discovery {
     pub fn start(&self, app: AppHandle) {
         let sock = match bind() {
@@ -80,12 +98,10 @@ impl Discovery {
             let mut buf = [0u8; 2048];
             loop {
                 let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-                let Ok(mut v) = serde_json::from_slice::<Value>(&buf[..n]) else { continue };
-                if v.get("app").and_then(Value::as_str) != Some(APP) {
-                    continue;
+                let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) else { continue };
+                if let Some(p) = clean(&v, &from.ip().to_string()) {
+                    let _ = app.emit("lan:peer", p);
                 }
-                v["ip"] = Value::String(from.ip().to_string());
-                let _ = app.emit("lan:peer", v);
             }
         });
     }
@@ -113,5 +129,20 @@ pub fn discovery_status(state: tauri::State<Discovery>) -> Result<u16, String> {
     match state.error.lock().unwrap().clone() {
         Some(e) => Err(e),
         None => Ok(PORT),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_packets_are_cut_down() {
+        assert!(clean(&json!({ "id": "ABCDEF" }), "1.2.3.4").is_none());
+        assert!(clean(&json!({ "app": APP, "id": 5 }), "1.2.3.4").is_none());
+        let p = clean(&json!({ "app": APP, "id": "ABCDEF", "name": "x".repeat(900), "evil": [1, 2], "ip": "9.9.9.9" }), "1.2.3.4").unwrap();
+        assert_eq!(p["name"].as_str().unwrap().len(), 32);
+        assert_eq!(p["ip"], "1.2.3.4");
+        assert!(p.get("evil").is_none());
     }
 }

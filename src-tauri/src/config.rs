@@ -9,9 +9,8 @@ use std::path::PathBuf;
 pub const IDENTIFIER: &str = "io.github.emre.screenclean";
 
 pub fn path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(IDENTIFIER)
+    crate::dev_dir()
+        .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(IDENTIFIER))
         .join("config.json")
 }
 
@@ -43,6 +42,23 @@ pub fn config_save(value: Value) -> Result<(), String> {
     }
     let tmp = p.with_extension("json.tmp");
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    write_private(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &p).map_err(|e| e.to_string())
+}
+
+/// Die Datei enthält den privaten Geräteschlüssel: unter Unix nur für den Besitzer
+/// lesbar. Unter Windows schützt der Profilordner (%APPDATA%) vor anderen Konten.
+fn write_private(p: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = fs::remove_file(p);
+        o.mode(0o600);
+    }
+    let mut f = o.open(p)?;
+    f.write_all(data)?;
+    f.sync_all()
 }

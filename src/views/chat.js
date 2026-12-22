@@ -1,85 +1,62 @@
-// Chat – derselbe Baustein für Host (Teilen) und Viewer (Session-Panel).
+// Chat für Host und Zuschauer: Blasen, Reaktionen, Eingabe.
 import { call } from '../lib/bridge.js';
-import { REACTIONS } from '../lib/host.js';
+import { enter } from '../lib/motion.js';
+import { REACTIONS } from '../lib/safe.js';
 import { onEvent } from '../lib/store.js';
-import { avatar, h, icon, linkify, t } from '../lib/ui.js';
+import { h, icon, linkify, mount, t } from '../lib/ui.js';
+import { empty } from './parts.js';
 
-const time = (ts) => window.I18n.date(new Date(ts), { hour: '2-digit', minute: '2-digit' });
-const openUrl = (url) => call('open_url', { url });
-
-/** source = { messages(): Msg[], send(text), react(emoji), isMine(msg), event } */
-export function chatPanel(source) {
-  const list = h('div.chat-list', { role: 'log', 'aria-live': 'polite' });
-  const send = h('button.send', { type: 'button', 'aria-label': t('chat.send'), disabled: true, onclick: () => submit() }, icon('ArrowRight', 17));
-  const input = h('textarea.chat-input', {
-    rows: 1,
-    maxlength: 1000,
-    placeholder: t('chat.message'),
-    'aria-label': t('chat.message'),
-    onkeydown: (e) => {
-      e.stopPropagation(); // nie an die Fernsteuerung durchreichen
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        submit();
-      }
-    },
-    onkeyup: (e) => e.stopPropagation(),
-    oninput: () => {
-      send.disabled = !input.value.trim();
-      autosize();
-    },
-  });
-  const autosize = () => {
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
-  };
+export function chatPanel({ messages, send, react, mine, event }) {
+  const list = h('div.bubbles', { role: 'log', 'aria-label': t('chat.title') });
+  const input = h('textarea.input', { rows: 1, maxLength: 1000, placeholder: t('chat.message'), 'aria-label': t('chat.message') });
   const submit = () => {
     if (!input.value.trim()) return;
-    source.send(input.value);
+    send(input.value);
     input.value = '';
-    send.disabled = true;
-    autosize();
+    grow();
   };
-
-  let shown = 0;
-  const render = () => {
-    const msgs = source.messages();
-    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
-    if (!msgs.length) {
-      shown = 0;
-      list.replaceChildren(h('div.empty', { style: { margin: 'auto' } }, icon('MessageCircle', 26), h('b', t('chat.empty')), h('span', t('chat.empty.hint'))));
-      return;
-    }
-    if (shown === 0 || msgs.length < shown) list.replaceChildren();
-    // nur neue Nachrichten anhängen – alte bleiben stehen, nichts flackert
-    for (let i = shown; i < msgs.length; i++) {
-      const m = msgs[i];
-      const prev = msgs[i - 1];
-      const grouped = prev && prev.from === m.from && m.ts - prev.ts < 120_000;
-      list.append(h(`div.msg${grouped ? '.grouped' : ''}`,
-        grouped ? h('span.avatar-gap') : avatar(m.name, m.color, 26),
-        h('div.bubble',
-          !grouped && h('div.meta', h('b', m.name), h('time', time(m.ts))),
-          h('div.text', linkify(m.text, openUrl)))));
-    }
-    shown = msgs.length;
-    if (atBottom || source.isMine(msgs.at(-1))) list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+  const grow = () => {
+    input.style.height = 'auto';
+    input.style.height = `${input.scrollHeight + 2}px`;
   };
-
-  onEvent(source.event, render);
-  onEvent('lang', () => {
-    input.placeholder = t('chat.message');
-    input.setAttribute('aria-label', t('chat.message'));
-    send.setAttribute('aria-label', t('chat.send'));
-    if (!source.messages().length) render();
+  input.addEventListener('input', grow);
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submit();
+    }
   });
-  render();
-
-  const el = h('div.chat',
-    list,
-    h('div.reactions', REACTIONS.map((e) => h('button.react', { type: 'button', 'aria-label': t('chat.reaction', { emoji: e }), onclick: () => source.react(e) }, e))),
-    h('div.chat-compose', input, send));
-  el.focusInput = () => input.focus();
-  el.refresh = () => { shown = 0; render(); };
+  let last = null;
+  const bubble = (m) => {
+    const joined = last && last.from === m.from && m.ts - last.ts < 180_000;
+    last = m;
+    return h(`div.bubble.${mine(m) ? 'out' : 'in'}${joined ? '.joined' : ''}`, { style: { '--c': m.color } },
+      h('span.who', m.name),
+      h('p', linkify(m.text, (url) => call('open_url', { url }).catch(() => {}))),
+      h('time', window.I18n.date(new Date(m.ts), { timeStyle: 'short' })));
+  };
+  const el = h('div.chat', list,
+    h('div.reacts', REACTIONS.map((e) => h('button', { type: 'button', 'aria-label': t('chat.reaction', { emoji: e }), onclick: () => react(e) }, e))),
+    h('form.writer', { onsubmit: (e) => { e.preventDefault(); submit(); } }, input,
+      h('button.send', { type: 'submit', 'aria-label': t('chat.send') }, icon('Send'))));
+  el.refresh = () => {
+    last = null;
+    const all = messages();
+    mount(list, all.length ? all.map(bubble) : empty('MessageCircle', t('chat.empty'), t('chat.empty.hint')));
+    list.scrollTop = list.scrollHeight;
+  };
+  el.focusInput = () => input.focus({ preventScroll: true });
+  onEvent(event, (m) => {
+    if (!m || messages().length < 2) return el.refresh();
+    const stick = mine(m) || list.scrollHeight - list.scrollTop - list.clientHeight < 90;
+    const b = bubble(m);
+    list.append(b);
+    if (list.childElementCount > 220) list.firstChild.remove();
+    enter(b, { x: mine(m) ? 24 : -24, y: 8, scale: 0.9 });
+    if (stick) list.scrollTop = list.scrollHeight;
+    return undefined;
+  });
+  el.refresh();
   return el;
 }

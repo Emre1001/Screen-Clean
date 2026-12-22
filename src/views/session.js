@@ -1,446 +1,599 @@
-// Zuschauen: Stream, farbige Cursor, Fernsteuerung, Chat, Diagnose.
-import { win } from '../lib/bridge.js';
-import { fmtCode, net } from '../lib/net.js';
-import { cfg, emit, findFriend, onEvent, upsertFriend } from '../lib/store.js';
+// Zuschauen und Steuern: Bild, Cursor, Eingaben, Chat, Messwerte.
+import { on as listen, win } from '../lib/bridge.js';
+import { cursorLabel, cursorLayer, floatReaction } from '../lib/cursors.js';
+import { animate, enter, keyed, leave, pop, reveal } from '../lib/motion.js';
+import { fmtCode } from '../lib/net.js';
+import { codecName } from '../lib/quality.js';
+import { cfg, emit, onEvent, setSetting, upsertFriend } from '../lib/store.js';
 import { fmtRate } from '../lib/stats.js';
-import { avatar, h, icon, mount, sound, t, toast } from '../lib/ui.js';
+import { avatar, button, h, icon, iconButton, lock, mount, setText, sound, svg, t, toast } from '../lib/ui.js';
 import { viewer } from '../lib/viewer.js';
 import { chatPanel } from './chat.js';
-import { cursorLabel, cursorLayer, seg } from './controls.js';
+import { seal, seg, sonar } from './parts.js';
 
-const MODIFIERS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'AltGraph', 'OS']);
+const MODS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'AltGraph', 'OS']);
 const COMBOS = [
-  ['combo.switch', ['Alt', 'Tab'], () => 'Alt Tab'],
-  ['combo.start', ['Meta'], () => 'Win'],
-  ['combo.desktop', ['Meta', 'd'], () => 'Win D'],
-  ['combo.taskmgr', ['Control', 'Shift', 'Escape'], () => `${t('kbd.ctrl')} ⇧ Esc`],
-  ['combo.close', ['Alt', 'F4'], () => 'Alt F4'],
-  ['combo.screenshot', ['PrintScreen'], () => t('kbd.print')],
+  ['combo.taskmgr', ['Control', 'Shift', 'Escape'], () => [t('kbd.ctrl'), 'Shift', 'Esc']],
+  ['combo.start', ['Meta'], () => ['Win']],
+  ['combo.switch', ['Alt', 'Tab'], () => ['Alt', 'Tab']],
+  ['combo.desktop', ['Meta', 'd'], () => ['Win', 'D']],
+  ['combo.close', ['Alt', 'F4'], () => ['Alt', 'F4']],
+  ['combo.screenshot', ['PrintScreen'], () => [t('kbd.print')]],
 ];
+const RAW = 'onpointerrawupdate' in window ? 'pointerrawupdate' : 'pointermove';
 
 export function sessionView() {
-  const video = h('video', { autoplay: true, playsInline: true });
-  const cursorLayer_ = h('div.cursor-layer');
-  const reactLayer = h('div.react-layer');
-  const msg = h('div.stage-msg');
-  const stage = h('div.stage', { tabindex: 0, 'aria-label': t('session.stage') }, video, cursorLayer_, reactLayer, msg);
-  const top = h('div.s-top');
-  const dock = h('div.s-dock.glass');
-  const hud = h('div.hud.glass', { hidden: !cfg.settings.diagnostics });
-  const panel = h('aside.s-panel.glass', { hidden: true });
-  const el = h('section.session', stage, top, dock, hud, panel);
-  let tab = 'chat';
-  let unread = 0;
-  let muted = false;
+  const video = h('video', { autoplay: true, playsInline: true, muted: true, disablePictureInPicture: true });
+  const audio = h('audio', { autoplay: true });
+  const cursors = h('div.layer');
+  const reacts = h('div.layer');
+  const msg = h('div.s-msg');
+  const stage = h('div.stage', { tabindex: 0, 'aria-label': t('session.stage') }, video, cursors, reacts);
+  const dock = h('div.s-dock');
+  const handle = h('button.s-handle', { type: 'button', 'aria-label': t('session.showBar') });
+  const hud = h('div.hud', { hidden: true });
+  const panel = h('aside.s-panel', { hidden: true });
+  const el = h('section.session.dark', { hidden: true, 'aria-label': t('session.stage') }, stage, audio, msg, hud, handle, dock, panel);
 
-  // --- Video-Geometrie (object-fit: contain → Letterbox beachten) ----------
-  function contentRect() {
-    const r = video.getBoundingClientRect();
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    if (!vw || !vh) return r;
-    const s = Math.min(r.width / vw, r.height / vh);
-    const w = vw * s;
-    const hh = vh * s;
-    return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - hh) / 2, width: w, height: hh };
-  }
-  function fitLayers() {
-    const c = contentRect();
+  // --- Geometrie: das Bild füllt die Bühne nicht immer ganz aus -----------------------------
+  let rect = { left: 0, top: 0, width: 1, height: 1 };
+  function fit() {
     const s = stage.getBoundingClientRect();
-    for (const layer of [cursorLayer_, reactLayer]) {
-      Object.assign(layer.style, { left: `${c.left - s.left}px`, top: `${c.top - s.top}px`, width: `${c.width}px`, height: `${c.height}px` });
-    }
+    const vw = video.videoWidth || 16;
+    const vh = video.videoHeight || 9;
+    const k = Math.min(s.width / vw, s.height / vh);
+    const [width, height] = [vw * k, vh * k];
+    rect = { left: s.left + (s.width - width) / 2, top: s.top + (s.height - height) / 2, width, height };
+    for (const l of [cursors, reacts]) Object.assign(l.style, { left: `${rect.left - s.left}px`, top: `${rect.top - s.top}px`, width: `${width}px`, height: `${height}px` });
   }
-  new ResizeObserver(fitLayers).observe(stage);
-  video.addEventListener('resize', fitLayers);
-  video.addEventListener('loadedmetadata', fitLayers);
+  new ResizeObserver(fit).observe(stage);
+  video.addEventListener('resize', fit);
+  const norm = (e) => {
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    return x >= 0 && x <= 1 && y >= 0 && y <= 1 && video.videoWidth ? [+x.toFixed(5), +y.toFixed(5)] : null;
+  };
 
-  function norm(e) {
-    const c = contentRect();
-    const x = (e.clientX - c.left) / c.width;
-    const y = (e.clientY - c.top) / c.height;
-    return x >= 0 && x <= 1 && y >= 0 && y <= 1 && video.videoWidth ? { x: +x.toFixed(5), y: +y.toFixed(5) } : null;
-  }
-
-  // --- Maus ----------------------------------------------------------------
+  // --- Maus -----------------------------------------------------------------------------------
   let inside = false;
-  stage.addEventListener('pointermove', (e) => {
-    wake();
+  const captured = () => document.pointerLockElement === stage;
+  function onMove(e) {
+    if (captured()) return viewer.moveBy(e.movementX, e.movementY);
     const p = norm(e);
-    if (!p) {
-      if (inside) viewer.cursor(null, null);
-      inside = false;
-      return;
+    if (p) viewer.move(...p);
+    else if (inside) viewer.move(null);
+    if (inside !== !!p) {
+      inside = !!p;
+      paintPointer();
     }
-    inside = true;
-    viewer.cursor(p.x, p.y);
-    viewer.input({ k: 'move', ...p });
-  });
+    return undefined;
+  }
+  stage.addEventListener(RAW, onMove);
+  stage.addEventListener('pointermove', () => viewer.controlling || wake());
   stage.addEventListener('pointerleave', () => {
-    if (inside) viewer.cursor(null, null);
+    if (inside) viewer.move(null);
     inside = false;
   });
+  // Knöpfe als Unterschied zum letzten Stand: so fehlt auch keiner, wenn mehrere zugleich gedrückt sind
+  const BITS = [[1, 0], [2, 2], [4, 1], [8, 3], [16, 4]];
+  let held = 0;
+  function buttons(e, first = []) {
+    const now = e.type === 'pointercancel' ? 0 : e.buttons;
+    const diff = now ^ held;
+    if (!diff) return;
+    held = now;
+    viewer.input(...first, ...BITS.filter(([bit]) => diff & bit).map(([bit, b]) => ({ k: 'btn', b, down: !!(now & bit) })));
+  }
   stage.addEventListener('pointerdown', (e) => {
     stage.focus({ preventScroll: true });
-    closePopovers();
-    const p = norm(e);
-    if (!viewer.controlling || !p) return;
-    e.preventDefault();
-    stage.setPointerCapture(e.pointerId);
-    viewer.input({ k: 'move', ...p });
-    viewer.input({ k: 'btn', b: e.button, down: true });
-  });
-  stage.addEventListener('pointerup', (e) => {
+    closeMenu();
     if (!viewer.controlling) return;
     e.preventDefault();
-    viewer.input({ k: 'btn', b: e.button, down: false });
+    if (game && !captured()) return void capture();
+    const p = captured() ? null : norm(e);
+    if (!captured() && !p) return;
+    if (!captured()) stage.setPointerCapture(e.pointerId);
+    tuck();
+    // Der Klick sitzt genau dort, wo der eigene Zeiger steht
+    buttons(e, p ? [{ k: 'move', x: p[0], y: p[1] }] : []);
   });
-  stage.addEventListener('contextmenu', (e) => viewer.controlling && e.preventDefault());
-  let wy = 0;
-  let wx = 0;
+  for (const ev of ['pointermove', 'pointerup', 'pointercancel']) {
+    stage.addEventListener(ev, (e) => {
+      if (!viewer.controlling) {
+        held = 0;
+        return;
+      }
+      if (held || ev !== 'pointermove') buttons(e, ev === 'pointerup' && !captured() && norm(e) ? [{ k: 'move', x: norm(e)[0], y: norm(e)[1] }] : []);
+    });
+  }
+  for (const ev of ['contextmenu', 'auxclick', 'dragstart']) stage.addEventListener(ev, (e) => viewer.controlling && e.preventDefault());
   stage.addEventListener('wheel', (e) => {
     if (!viewer.controlling) return;
     e.preventDefault();
-    const f = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 300 : 1;
-    wy += e.deltaY * f;
-    wx += e.deltaX * f;
-    const dy = Math.trunc(wy / 100);
-    const dx = Math.trunc(wx / 100);
-    if (dy || dx) {
-      wy -= dy * 100;
-      wx -= dx * 100;
-      viewer.input({ k: 'wheel', dx, dy });
-    }
+    const f = [100, 3, 1][e.deltaMode];
+    viewer.input({ k: 'wheel', dx: +(e.deltaX / f).toFixed(3), dy: +(e.deltaY / f).toFixed(3) });
   }, { passive: false });
 
-  // --- Tastatur ------------------------------------------------------------
+  /** Eigener Zeiger ohne Verzögerung, in der Form, die er beim Host gerade hat. */
+  function paintPointer() {
+    stage.style.cursor = !viewer.controlling ? '' : viewer.pointerInVideo && inside ? 'none' : inside ? viewer.shape : 'default';
+  }
+
+  // --- Spielmodus: Maus einfangen, Tasten nach Lage statt nach Zeichen ---------------------------
+  let game = false;
+  async function capture() {
+    try {
+      await stage.requestPointerLock({ unadjustedMovement: true });
+    } catch {
+      try {
+        await stage.requestPointerLock();
+      } catch {
+        toast(t('session.game.failed'), { type: 'warn' });
+      }
+    }
+  }
+  function setGame(on) {
+    game = on;
+    if (on && viewer.controlling) capture();
+    else if (captured()) document.exitPointerLock();
+  }
+  document.addEventListener('pointerlockchange', () => {
+    if (captured()) {
+      viewer.startCapture();
+      tip([t('session.game.on'), ' ', h('kbd', 'Esc')]);
+    } else if (game && viewer.controlling) {
+      releaseKeys();
+      tip([t('session.game.click')]);
+    }
+  });
+
+  // --- Tastatur ------------------------------------------------------------------------------------
+  let meta = false; // Windows-Taste kommt aus dem System-Hook, nicht vom Browser
+  let last = [false, false, false, false];
+  const scans = new Set();
   const mods = (e) => {
     const altgr = e.getModifierState('AltGraph');
-    return [e.ctrlKey && !altgr, e.shiftKey, e.altKey && !altgr, e.metaKey];
+    return (last = [e.ctrlKey && !altgr, e.shiftKey, e.altKey && !altgr, e.metaKey || meta]);
   };
+  function releaseKeys() {
+    scans.forEach((c) => viewer.input({ k: 'scan', c, down: false }));
+    scans.clear();
+    meta = false;
+    last = [false, false, false, false];
+    viewer.input({ k: 'mods', m: last });
+  }
   function onKey(e, down) {
-    if (!viewer.controlling) return;
+    if (!viewer.controlling || el.hidden) return undefined;
     e.preventDefault();
-    const m = mods(e);
-    if (MODIFIERS.has(e.key)) return viewer.input({ k: 'mods', m });
-    if (e.key === 'Dead' || e.key === 'Unidentified' || e.isComposing) return;
-    const shortcut = m[0] || m[2] || m[3];
-    if (e.key.length === 1 && !/^[a-z0-9 ]$/i.test(e.key) && !shortcut) {
-      // Sonderzeichen/Umlaute/AltGr: layout-unabhängig als Text
-      if (down) viewer.input({ k: 'text', s: e.key });
-      return;
+    if (captured()) {
+      if (e.repeat || !e.code) return undefined;
+      down ? scans.add(e.code) : scans.delete(e.code);
+      return viewer.input({ k: 'scan', c: e.code, down });
     }
-    viewer.input({ k: 'key', key: e.key.length === 1 ? e.key.toLowerCase() : e.key, down, m });
+    const m = mods(e);
+    if (MODS.has(e.key)) return viewer.input({ k: 'mods', m });
+    if (e.key === 'Dead' || e.key === 'Unidentified' || e.isComposing) return undefined;
+    const short = m[0] || m[2] || m[3];
+    const letter = /^[a-z0-9 ]$/i.test(e.key);
+    // Umlaute, Sonderzeichen, Feststelltaste: als Text – unabhängig vom Tastaturlayout drüben
+    if (e.key.length === 1 && !short && (!letter || (/[A-Z]/.test(e.key) && !e.shiftKey))) return down ? viewer.input({ k: 'text', s: e.key }) : undefined;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const ev = { k: 'key', key, down, m };
+    if (down && m[0] && !m[2] && (key === 'c' || key === 'x')) viewer.copiedAt = performance.now();
+    if (down && !e.repeat && m[0] && !m[2] && key === 'v') return viewer.pasteThen(ev);
+    return viewer.input(ev);
   }
   stage.addEventListener('keydown', (e) => onKey(e, true));
   stage.addEventListener('keyup', (e) => onKey(e, false));
-  stage.addEventListener('blur', () => viewer.controlling && viewer.input({ k: 'mods', m: [false, false, false, false] }));
+  stage.addEventListener('blur', () => viewer.controlling && releaseKeys());
+  // Windows-Taste, Alt+Tab & Co.: fängt der Rust-Teil ab, bevor Windows sie selbst nutzt
+  listen('sys:key', ({ key, down }) => {
+    if (!viewer.controlling || document.activeElement !== stage) return;
+    if (key === 'Meta') {
+      meta = down;
+      last = [last[0], last[1], last[2], down];
+      viewer.input({ k: 'mods', m: last });
+    } else viewer.input({ k: 'key', key, down, m: last });
+  });
+  addEventListener('keydown', (e) => {
+    if (el.hidden || viewer.controlling || e.target.closest?.('input, textarea')) return;
+    if (e.key === 'F11' || (e.key === 'Escape' && full)) {
+      e.preventDefault();
+      setFull(!full);
+    }
+  });
 
-  // --- Cursor der anderen ----------------------------------------------------
-  // Liegt das Host-Overlay im Stream (Linux), sind die Cursor schon im Bild.
-  const others = cursorLayer(cursorLayer_);
+  // --- Fremde Cursor ---------------------------------------------------------------------------------
+  const sync = cursorLayer(cursors);
   function paintCursors() {
-    const show = cfg.settings.remoteCursors && !viewer.overlayInCapture;
-    const byId = new Map(viewer.list.map((p) => [p.id, p]));
     const list = [];
-    if (show) {
-      for (const [id, c] of viewer.cursors) {
-        const p = byId.get(id);
-        if (p && c.x != null) list.push({ id, x: c.x, y: c.y, name: cursorLabel(p.name, viewer.cursorNames), color: p.color });
+    // Liegt das Overlay des Hosts im Bild (Linux), sind sie dort schon zu sehen
+    if (cfg.settings.remoteCursors && !viewer.overlayInCapture) {
+      for (const p of viewer.list) {
+        const c = viewer.cursors.get(p.id);
+        if (c) list.push({ id: p.id, ...c, name: cursorLabel(p.name, viewer.cursorNames), color: p.color });
       }
     }
-    others.sync(list);
+    if (viewer.hostCursor && !viewer.pointerInVideo && viewer.host) list.push({ id: 'host', ...viewer.hostCursor, name: viewer.host.name, color: viewer.host.color });
+    sync(list);
   }
 
-  function floatReaction({ emoji, name, color }) {
-    const f = h('div.floater', { style: { left: `${12 + Math.random() * 76}%`, '--c': color } }, h('span.emoji', emoji), h('span.who', name));
-    reactLayer.append(f);
-    setTimeout(() => f.remove(), 2700);
-  }
-
-  // --- Auto-Ausblenden der Bedienelemente -----------------------------------
-  let idleTimer;
+  // --- Leiste ------------------------------------------------------------------------------------------
+  let hideTimer;
+  const busy = () => dock.matches(':hover, :focus-within') || !!menu;
   function wake() {
-    el.classList.remove('idle');
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      const busy = !panel.hidden || dock.matches(':hover') || dock.querySelector('.popover');
-      if (viewer.state === 'live' && viewer.stream && !busy) el.classList.add('idle');
-    }, 2800);
+    el.classList.remove('tucked');
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(tuck, viewer.controlling ? 1400 : 2600);
   }
-
-  // --- Oberleiste & Dock -----------------------------------------------------
-  const tbtn = (ic, tip, onclick, cls = '') => h(`button.icon-btn${cls}`, { type: 'button', 'data-tip': tip, 'aria-label': tip, onclick }, icon(ic, 19));
-  const statusText = () => {
-    if (viewer.state === 'live') {
-      if (viewer.controlling) return t('session.youControl');
-      const s = viewer.stats;
-      return s?.fps ? `${s.fps} FPS · ${s.ping ?? '–'} ms` : t('session.connected');
-    }
-    return { connecting: t('session.connecting'), waiting: t('session.waiting'), reconnecting: t('session.reconnecting'), ended: t('session.disconnected') }[viewer.state] || '';
-  };
-
-  function paintTop() {
-    const name = viewer.host?.name || fmtCode(viewer.code);
-    mount(top, h('div.host-chip.glass',
-      h('button.icon-btn.tip-down', { type: 'button', 'aria-label': t('session.backToApp.label'), 'data-tip': t('session.backToApp'), onclick: () => emit('nav', 'app') }, icon('ChevronLeft', 19)),
-      viewer.host ? avatar(viewer.host.name, viewer.host.color, 28) : null,
-      h('div', h('b', name), h('div.sub', statusText()))));
+  function tuck() {
+    clearTimeout(hideTimer);
+    if (viewer.state !== 'live' || !viewer.stream || busy()) return;
+    el.classList.add('tucked');
+    if (!viewer.controlling) return;
+    stage.focus({ preventScroll: true });
   }
+  handle.addEventListener('pointerenter', wake);
+  handle.addEventListener('click', wake);
+  dock.addEventListener('pointerleave', () => {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (dock.contains(document.activeElement)) stage.focus({ preventScroll: true });
+      tuck();
+    }, 900);
+  });
 
+  const face = h('span');
+  const name = h('b.ellipsis');
+  const sub = h('small');
+  const lockIcon = seal('open', 15);
+  const subText = h('span');
+  sub.append(lockIcon, subText);
+  const ctl = button('btn-primary', 'Gamepad2', t('session.control'), () => (viewer.controlling ? viewer.releaseControl() : viewer.requestControl()));
+  const unreadBadge = h('i.badge', { hidden: true });
+  const chatBtn = iconButton('MessageCircle', t('chat.title'), () => openPanel('chat'));
+  const peopleBtn = iconButton('Users', t('share.people'), () => openPanel('people'));
+  const fullBtn = iconButton('Maximize', t('session.fullscreen'), () => setFull(!full));
+  const moreBtn = iconButton('SlidersHorizontal', t('session.more'), () => (menu ? closeMenu() : openMenu()));
+  const sep = h('span.sep');
+  const liveOnly = [ctl, sep, h('span.with-badge', chatBtn, unreadBadge), peopleBtn, moreBtn];
+  dock.append(iconButton('ChevronLeft', t('session.backToApp'), () => emit('nav', { to: 'app' })),
+    h('span.s-host', face, h('span', { style: { minWidth: 0 } }, name, sub)), ...liveOnly, fullBtn, iconButton('LogOut', t('session.leave'), leaveNow, '.leave'));
+
+  let faceKey = '';
+  function statusText() {
+    const s = viewer.stats;
+    if (viewer.state !== 'live') return t(`session.${viewer.state}`);
+    if (viewer.controlling) return s?.ping != null ? `${t('session.youControl')} · ${s.ping} ms` : t('session.youControl');
+    return viewer.sharing && s?.fps ? `${s.fps} FPS · ${s.ping ?? '–'} ms` : t('session.connected');
+  }
   function paintDock() {
     const live = viewer.state === 'live';
-    if (!live) {
-      mount(dock, tbtn('Maximize', t('session.fullscreen'), toggleFullscreen), h('span.divider'), tbtn('LogOut', t('session.leave'), leave, '.danger'));
-      return;
+    const who = viewer.host?.name || fmtCode(viewer.code);
+    const key = `${who}|${viewer.host?.color}`;
+    if (key !== faceKey) {
+      faceKey = key;
+      mount(face, avatar(who, viewer.host?.color || '#66666d', 34));
+      setText(name, who);
     }
-    const isFriend = !!findFriend(viewer.code);
-    const ctl = !viewer.sharing ? null
-      : viewer.controlling ? h('button.btn.ctl.on', { type: 'button', onclick: () => viewer.releaseControl() }, icon('Gamepad2', 17), t('session.release'))
-        : viewer.ctlPending ? h('button.btn', { type: 'button', disabled: true }, h('span.spinner'), t('session.requested'))
-          : h('button.btn', { type: 'button', onclick: () => viewer.requestControl() }, icon('Gamepad2', 17), t('session.control'));
-    mount(dock,
-      ctl, ctl && h('span.divider'),
-      h('span.badge-wrap', tbtn('MessageCircle', t('chat.title'), () => openPanel('chat'), !panel.hidden && tab === 'chat' ? '.on' : ''), unread ? h('span.count', unread > 9 ? '9+' : unread) : null),
-      tbtn('Users', t('share.people'), () => openPanel('people'), !panel.hidden && tab === 'people' ? '.on' : ''),
-      keysMenu(),
-      tbtn(muted ? 'VolumeX' : 'Volume2', muted ? t('session.unmute') : t('session.mute'), () => { muted = !muted; video.muted = muted; paintDock(); }, '.hide-sm'),
-      tbtn('Activity', t('session.diagnostics'), () => { hud.hidden = !hud.hidden; paintHud(); paintDock(); }, `${hud.hidden ? '' : '.on'}.hide-sm`),
-      tbtn(el.classList.contains('immersive') ? 'Minimize' : 'Maximize', t('session.fullscreen'), toggleFullscreen, '.hide-sm'),
-      tbtn('Star', isFriend ? t('session.friendSaved') : t('people.saveFriend'), () => {
-        upsertFriend(viewer.code, viewer.host?.name);
-        toast(t('session.savedToast', { name: viewer.host?.name || 'Host' }), { type: 'ok', icon: 'Star' });
-        paintDock();
-      }, isFriend ? '.on' : ''),
-      h('span.divider'),
-      tbtn('LogOut', t('session.leave'), leave, '.danger'));
+    setText(subText, statusText());
+    lockIcon.set(viewer.link?.ready ? 'closed' : 'open');
+    liveOnly.forEach((x) => (x.hidden = !live));
+    ctl.hidden = !live || !viewer.sharing;
+    ctl.classList.toggle('on', viewer.controlling);
+    ctl.disabled = viewer.ctlPending;
+    ctl.set(viewer.controlling ? 'X' : 'Gamepad2', t(viewer.controlling ? 'session.release' : viewer.ctlPending ? 'session.requested' : 'session.control'));
+    chatBtn.classList.toggle('on', !panel.hidden && tab === 'chat');
+    peopleBtn.classList.toggle('on', !panel.hidden && tab === 'people');
+    unreadBadge.hidden = !unread;
+    setText(unreadBadge, unread > 9 ? '9+' : String(unread));
   }
 
-  function keysMenu() {
-    const wrap = h('span.pop-wrap');
-    const b = tbtn('Keyboard', t('session.keys'), (e) => {
-      e.stopPropagation();
-      const open = wrap.querySelector('.popover');
-      if (open) return open.remove();
-      wrap.append(h('div.popover.glass',
-        h('div.pop-title', t('session.keys.title')),
-        COMBOS.map(([label, keys, kb]) => h('button.pop-item', { type: 'button', onclick: () => { viewer.input({ k: 'combo', keys }); closePopovers(); } }, t(label), h('kbd', kb())))));
-    });
-    b.disabled = !viewer.controlling;
-    wrap.append(b);
-    return wrap;
+  // --- Menü ----------------------------------------------------------------------------------------------
+  let menu = null;
+  let volume = 1;
+  function openMenu() {
+    const item = (ic, label, hint, run, end) => h('button.pop-item', { type: 'button', onclick: run }, icon(ic, 17), h('span', label, hint && h('small', hint)), end);
+    const flip = (ic, label, hint, on, run) => {
+      const b = item(ic, label, hint, () => {
+        const v = b.getAttribute('aria-checked') !== 'true';
+        b.setAttribute('aria-checked', String(v));
+        run(v);
+      }, h('span.switch'));
+      b.setAttribute('role', 'switch');
+      b.setAttribute('aria-checked', String(on));
+      return b;
+    };
+    const vol = h('input', { type: 'range', min: 0, max: 1, step: 0.01, 'aria-label': t('session.volume') });
+    vol.value = volume;
+    const volIcon = iconButton('Volume2', t('session.mute'), () => { vol.value = Number(vol.value) ? 0 : 1; setVol(); });
+    const setVol = () => {
+      volume = Number(vol.value);
+      audio.volume = volume;
+      audio.play().catch(() => {});
+      vol.style.setProperty('--p', `${volume * 100}%`);
+      volIcon.set(volume ? 'Volume2' : 'VolumeX');
+    };
+    vol.addEventListener('input', setVol);
+    setVol();
+    const known = cfg.friends.some((f) => f.code === viewer.code);
+    menu = h('div.popover',
+      viewer.audio && [h('h4', t('session.volume')), h('div.volume', volIcon, vol)],
+      flip('Gamepad2', t('session.game'), t('session.game.hint'), game, setGame),
+      flip('Activity', t('session.diagnostics'), '', cfg.settings.diagnostics, (v) => setSetting('diagnostics', v)),
+      !known && item('UserPlus', t('people.saveFriend'), '', () => {
+        upsertFriend(viewer.code, viewer.host?.name, { key: viewer.link?.peer?.key || '' });
+        toast(t('session.savedToast', { name: viewer.host?.name || '' }), { type: 'ok' });
+        closeMenu();
+      }),
+      viewer.controlling && [h('h4', t('session.keys')), COMBOS.map(([label, keys, kb]) => h('button.pop-item', { type: 'button', onclick: () => { viewer.input({ k: 'combo', keys }); closeMenu(); } }, h('span', t(label)), h('span.keys', { style: { flex: 'none' } }, kb().map((k) => h('kbd', k)))))]);
+    dock.append(menu);
+    moreBtn.classList.add('on');
+    pop(menu, { duration: 380 });
   }
-  const closePopovers = () => el.querySelectorAll('.popover').forEach((p) => p.remove());
+  function closeMenu() {
+    if (!menu) return;
+    leave(menu, { y: -8 });
+    menu = null;
+    moreBtn.classList.remove('on');
+  }
+  document.addEventListener('pointerdown', (e) => menu && !menu.contains(e.target) && !moreBtn.contains(e.target) && closeMenu());
 
-  function leave() {
+  function leaveNow() {
     viewer.leave();
-    emit('nav', 'join');
+    emit('nav', { to: 'app' });
   }
 
-  async function toggleFullscreen() {
-    const on = !el.classList.contains('immersive');
-    el.classList.toggle('immersive', on);
-    await win.fullscreen(on).catch(() => {});
-    paintDock();
+  let full = false;
+  function setFull(on) {
+    if (full === on) return;
+    full = on;
+    fullBtn.set(on ? 'Minimize' : 'Maximize');
+    win.fullscreen(on).catch(() => {});
   }
 
-  // --- Panel (Chat / Personen) ----------------------------------------------
+  let tipEl;
+  function tip(content) {
+    tipEl?.remove();
+    const x = (tipEl = h('div.s-tip', content));
+    el.append(x);
+    animate(x, [{ opacity: 0, transform: 'translate(-50%,16px)' }, { opacity: 1, transform: 'translate(-50%,0)' }]);
+    setTimeout(() => animate(x, [{ opacity: 1 }, { opacity: 0 }], { duration: 240, fill: 'forwards' }).then(() => x.remove()), 3600);
+  }
+
+  // --- Seitenleiste: Chat, Personen ---------------------------------------------------------------------------
+  let tab = 'chat';
+  let unread = 0;
   const chat = chatPanel({
     messages: () => viewer.chat,
-    send: (t) => viewer.sendChat(t),
+    send: (x) => viewer.sendChat(x),
     react: (e) => viewer.react(e),
-    isMine: (m) => m?.from === net.id,
+    mine: (m) => m?.from === viewer.id,
     event: 'viewer:chat',
   });
-  const people = h('div.people');
-  const makeTabs = () => seg([['chat', t('chat.title')], ['people', t('share.people')]], tab, (v) => { tab = v; paintPanel(); paintDock(); });
-  let tabs = makeTabs();
-  const closeBtn = () => tbtn('X', t('common.close'), () => { panel.hidden = true; paintDock(); });
-  const panelBody = h('div.panel-body');
-  const panelHead = h('div.panel-head', tabs, closeBtn());
-  panel.append(panelHead, panelBody);
-
+  const list = h('div.list');
+  const safety = h('div.sas.safety', seal('closed', 30), h('span', h('small', t('sas.title')), h('b')));
+  const people = h('div', { style: { overflowY: 'auto' } }, list, safety, h('p.hint', { style: { padding: '10px 6px' } }, t('sas.hint')));
+  const setList = keyed(list, (p) => p.id, (first) => {
+    const small = h('small.num');
+    const node = h('div.row', avatar(first.name, first.color, 38), h('div.grow', h('b.ellipsis', first.name), small));
+    node.update = (p) => {
+      small.classList.toggle('tone-wait', p.ctl);
+      setText(small, [p.id === 'host' ? t('people.hostSharing') : p.ctl ? t('people.controls') : t('people.watching'), p.id === viewer.id && t('people.you'), p.rtt != null && `${p.rtt} ms`].filter(Boolean).join(' · '));
+    };
+    node.update(first);
+    return node;
+  });
+  const tabs = seg([['chat', t('chat.title')], ['people', t('share.people')]], tab, (v) => { tab = v; paintPanel(); paintDock(); }, t('share.people'));
+  const panelBody = h('div', { style: { minHeight: 0, display: 'grid' } });
+  panel.append(h('div.panel-head', tabs, iconButton('X', t('common.close'), () => openPanel(tab))), panelBody);
   function openPanel(next) {
-    if (!panel.hidden && tab === next) panel.hidden = true;
-    else {
+    closeMenu();
+    const close = !panel.hidden && tab === next;
+    tab = next;
+    tabs.set(next);
+    if (close) {
+      el.classList.remove('with-panel');
+      animate(panel, [{ transform: 'none', opacity: 1 }, { transform: 'translateX(40px)', opacity: 0 }], { duration: 200 }).then(() => {
+        panel.hidden = !el.classList.contains('with-panel');
+        paintDock();
+      });
+      stage.focus({ preventScroll: true });
+    } else if (panel.hidden) {
       panel.hidden = false;
-      tab = next;
-      tabs.set(next);
+      el.classList.add('with-panel');
+      enter(panel, { x: 70, y: 0, duration: 520 });
     }
     paintPanel();
     paintDock();
-    if (!panel.hidden && tab === 'chat') chat.focusInput();
+    if (!close && tab === 'chat') chat.focusInput();
   }
-
   function paintPanel() {
     if (panel.hidden) return;
     if (tab === 'chat') unread = 0;
     const want = tab === 'chat' ? chat : people;
-    if (panelBody.firstChild !== want) mount(panelBody, want);
-    if (tab === 'people') paintPeople();
+    if (panelBody.firstChild !== want) {
+      mount(panelBody, want);
+      if (tab === 'chat') chat.refresh();
+    }
+    if (tab !== 'people') return;
+    setList([...(viewer.host ? [{ id: 'host', ...viewer.host }] : []), ...viewer.list]);
+    setText(safety.querySelector('b'), viewer.sas || '–');
   }
 
-  function paintPeople() {
-    const host = viewer.host;
-    mount(people, h('div',
-      host && h('div.row.has-avatar', avatar(host.name, host.color, 32), h('div.row-main', h('span.row-title', host.name), h('span.row-sub', t('people.hostSharing'))), h('span.badge', icon('Crown', 12), t('people.host'))),
-      viewer.list.map((p) => h('div.row.has-avatar',
-        avatar(p.name, p.color, 32),
-        h('div.row-main', h('span.row-title', p.name, p.id === net.id ? h('span.row-sub', ` · ${t('people.you')}`) : ''), h('span.row-sub.num', p.rtt != null ? `${p.rtt} ms` : t('people.watching'))),
-        p.ctl && h('span.badge.amber', icon('Gamepad2', 12), t('people.controls'))))));
-  }
-
-  // --- Diagnose ---------------------------------------------------------------
-  const history = [];
+  // --- Messwerte ---------------------------------------------------------------------------------------------------
+  const HUD = [
+    ['FPS', (s) => s.fps], ['hud.resolution', (s) => (s.width ? `${s.width}×${s.height}` : '–')], ['hud.bitrate', (s) => fmtRate(s.kbps)],
+    ['Ping', (s) => (s.ping != null ? `${s.ping} ms` : '–')], ['hud.buffer', (s) => (s.delay != null ? `${s.delay} ms` : '–')], ['hud.loss', (s) => `${s.loss.toFixed(1)} %`],
+    ['Codec', (s) => (s.codec ? `${codecName(s.codec)} · ${t(s.hw ? 'hud.gpu' : 'hud.cpu')}` : '–')], ['hud.route', (s) => (s.route ? t(`route.${s.route}`) : '–')],
+  ];
+  const values = HUD.map(() => h('dd'));
+  const line = svg('polyline', {});
+  hud.append(h('dl', HUD.map(([k], i) => [h('dt', k.includes('.') ? t(k) : k), values[i]])), svg('svg', { viewBox: '0 0 120 32', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, line));
+  const hist = [];
   function paintHud() {
-    if (hud.hidden) return;
     const s = viewer.stats;
-    if (!s) return mount(hud);
-    history.push(s.kbps);
-    if (history.length > 40) history.shift();
-    const max = Math.max(1000, ...history);
-    const pts = history.map((v, i) => `${(i / 39) * 120},${30 - (v / max) * 27}`).join(' ');
-    const good = (s.ping ?? 0) < 80 && s.loss < 2;
-    mount(hud,
-      h('div.hud-h', h(`span.dot.${good ? 'ok' : 'warn'}`), t('hud.title')),
-      h('div.hud-grid', [
-        ['FPS', s.fps], [t('hud.bitrate'), fmtRate(s.kbps)], ['Ping', s.ping != null ? `${s.ping} ms` : '–'], [t('hud.loss'), `${s.loss.toFixed(1)} %`],
-        [t('hud.resolution'), s.width ? `${s.width}×${s.height}` : '–'], ['Codec', s.codec || '–'], ['Decoder', s.encoder || '–'], [t('hud.route'), s.route ? t(`route.${s.route}`) : '–'],
-      ].map(([k, v]) => [h('span.k', k), h('span.v', String(v))])),
-      spark(pts));
-  }
-  function spark(pts) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 120 32');
-    svg.setAttribute('preserveAspectRatio', 'none');
-    svg.classList.add('spark');
-    const pl = document.createElementNS(ns, 'polyline');
-    pl.setAttribute('points', pts);
-    svg.append(pl);
-    return svg;
+    hud.hidden = !cfg.settings.diagnostics || !s;
+    if (hud.hidden) return;
+    HUD.forEach(([, f], i) => setText(values[i], String(f(s))));
+    hist.push(s.fps);
+    if (hist.length > 40) hist.shift();
+    const max = Math.max(30, ...hist);
+    line.setAttribute('points', hist.map((v, i) => `${(i / 39) * 120},${31 - (v / max) * 29}`).join(' '));
   }
 
-  // --- Zustandsmeldungen -------------------------------------------------------
-  let countdown;
+  // --- Meldungen in der Mitte ------------------------------------------------------------------------------------------
+  let msgKey = '';
+  let count;
+  const waitSeal = seal('open', 42);
+  const waves = sonar('X');
+  waves.lastChild.replaceChildren(waitSeal);
   function paintMsg() {
-    clearInterval(countdown);
-    const s = viewer.state;
-    const code = fmtCode(viewer.code);
-    const box = (visual, title, text, ...actions) =>
-      mount(msg, h('div.msg-box', visual, h('h2', title), text && h('p', text), actions.length ? h('div.row-actions', actions) : null));
-    const cancel = () => h('button.btn.ghost', { type: 'button', onclick: leave }, t('common.cancel'));
-    msg.hidden = false;
+    const { state: s, info } = viewer;
+    const who = viewer.host?.name || fmtCode(viewer.code);
+    const key = s === 'live' ? (!viewer.sharing ? 'idle' : !viewer.stream ? 'starting' : viewer.paused ? 'paused' : '') : s;
     el.dataset.state = s;
-    if (s === 'connecting') return box(h('div.orbit'), t('session.msg.connecting', { code }), t('session.msg.connecting.text'), cancel());
-    if (s === 'waiting') return box(h('div.orbit'), t('session.msg.waiting'), t('session.msg.waiting.text', { code }), cancel());
-    if (s === 'reconnecting') {
-      const tick = () => {
-        const left = Math.max(0, Math.ceil((viewer.info.at - Date.now()) / 1000));
-        box(h('div.orbit.warn'), t('session.msg.interrupted'), t(left ? 'session.msg.retryIn' : 'session.msg.retryNow', { reason: t(viewer.info.reason), seconds: left, attempt: viewer.info.attempt, max: viewer.info.max }),
-          h('button.btn.primary', { type: 'button', onclick: () => viewer.retryNow() }, icon('RefreshCw', 16), t('session.tryNow')), cancel());
-      };
-      tick();
-      countdown = setInterval(tick, 1000);
+    el.classList.toggle('paused', key === 'paused');
+    el.classList.toggle('no-picture', key === 'idle' || key === 'starting');
+    waitSeal.set(s === 'connecting' ? 'open' : s === 'waiting' ? 'closed' : s === 'live' ? 'done' : 'open');
+    const id = `${key}|${info.reason || ''}|${info.attempt || ''}|${who}|${viewer.sas}`;
+    if (id === msgKey) return;
+    const same = msgKey.split('|')[0] === key;
+    msgKey = id;
+    clearInterval(count);
+    if (!key) {
+      const old = msg.firstChild;
+      if (old) leave(old, { scale: 1.06, duration: 260 });
       return;
     }
-    if (s === 'ended') {
-      const c = viewer.code;
-      return box(h('div.msg-icon', icon('X', 26)), t('session.msg.ended'), t(viewer.info.reason, { detail: t(viewer.info.detail || '') }),
-        h('button.btn.primary', { type: 'button', onclick: () => { const err = viewer.join(c); if (err) toast(t(err), { type: 'warn' }); } }, icon('RefreshCw', 16), t('session.reconnect')),
-        h('button.btn.ghost', { type: 'button', onclick: () => { viewer.setState('idle'); emit('nav', 'join'); } }, t('common.close')));
-    }
-    if (s === 'live' && !viewer.sharing) return box(h('div.msg-icon', icon('MonitorUp', 26)), t('session.msg.notSharing', { name: viewer.host?.name || code }), t('session.msg.notSharing.text'));
-    if (s === 'live' && !viewer.stream) return box(h('div.orbit'), t('session.msg.starting'), null);
-    if (s === 'live' && viewer.paused) return box(h('div.msg-icon', icon('Pause', 26)), t('share.paused'), t('session.msg.paused.text', { name: viewer.host?.name || '' }));
-    msg.hidden = true;
+    const cancel = () => button('btn-soft', '', t('common.cancel'), leaveNow);
+    const badge = (ic, bad) => h(`span.dialog-ic${bad ? '.bad' : ''}`, icon(ic, 32));
+    const sas = viewer.sas && h('div.sas', seal('closed', 30), h('span', h('small', t('sas.title')), h('b', viewer.sas)));
+    const text = h('p');
+    let content;
+    if (key === 'connecting') content = [waves, h('h2', t('session.msg.connecting', { code: fmtCode(viewer.code) })), h('p', t('session.msg.connecting.text')), h('div.btn-row', cancel())];
+    else if (key === 'waiting') content = [waves, h('h2', t('session.msg.waiting')), h('p', t('session.msg.waiting.text')), sas, h('p.hint', t('sas.hint')), h('div.btn-row', cancel())];
+    else if (key === 'reconnecting') {
+      const tick = () => {
+        const left = Math.max(0, Math.ceil((info.at - Date.now()) / 1000));
+        setText(text, t(left ? 'session.msg.retryIn' : 'session.msg.retryNow', { reason: t(info.reason), seconds: left, attempt: info.attempt, max: info.max }));
+      };
+      tick();
+      count = setInterval(tick, 500);
+      content = [waves, h('h2', t('session.msg.interrupted')), text, h('div.btn-row', cancel(), button('btn-primary', 'RefreshCw', t('session.tryNow'), () => viewer.retryNow()))];
+    } else if (key === 'ended') {
+      const { code } = viewer;
+      const close = button('btn-soft', '', t('common.close'), () => { viewer.setState('idle'); emit('nav', { to: 'app' }); });
+      const again = (run) => () => { const err = run(); if (err) toast(t(err), { type: 'warn' }); };
+      content = info.reason === 'reason.keyChanged'
+        ? [badge('ShieldAlert', true), h('h2', t('session.key.title')), h('p', t('session.key.text')), h('div.btn-row', close, button('btn-danger', 'ShieldCheck', t('session.key.trust'), again(() => viewer.trustNewKey())))]
+        : [badge('X', true), h('h2', t('session.msg.ended')), h('p', t(info.reason, { detail: info.detail ? t(info.detail) : '' })), h('div.btn-row', close, button('btn-primary', 'RefreshCw', t('session.reconnect'), again(() => viewer.join(code))))];
+    } else if (key === 'idle') content = [badge('MonitorUp'), h('h2', t('session.msg.notSharing', { name: who })), h('p', t('session.msg.notSharing.text'))];
+    else if (key === 'paused') content = [badge('Pause'), h('h2', t('share.paused')), h('p', t('session.msg.paused.text', { name: who }))];
+    else content = [waves, h('h2', t('session.msg.starting'))];
+    const box = h('div', content);
+    mount(msg, box);
+    if (!same) [...box.children].forEach((c, i) => c !== waves && enter(c, { i }));
   }
 
-  // --- Ereignisse ----------------------------------------------------------------
-  const repaint = () => {
-    paintTop();
+  // --- Ereignisse ---------------------------------------------------------------------------------------------------------
+  const paint = () => {
     paintDock();
     paintMsg();
     paintPanel();
   };
-  onEvent('viewer:state', (st) => {
-    if (st.state === 'live') {
-      chat.refresh();
-      if (cfg.settings.diagnostics) hud.hidden = false;
+  onEvent('viewer:state', ({ state }) => {
+    if (state === 'live') chat.refresh();
+    if (state === 'connecting') {
+      unread = 0;
+      hist.length = 0;
     }
-    if (st.state === 'idle') el.classList.remove('immersive');
-    repaint();
+    if (state === 'idle') close();
+    paint();
     wake();
   });
   onEvent('viewer:stream', (s) => {
-    if (video.srcObject !== s) video.srcObject = s;
     if (s) {
-      video.play().catch(() => {
-        // Autoplay mit Ton blockiert → stumm starten, Ton per Klick
-        muted = video.muted = true;
-        video.play().catch(() => {});
-        toast(t('session.autoplayMuted'), { icon: 'VolumeX' });
-        paintDock();
-      });
-    }
-    repaint();
+      video.srcObject = s;
+      video.play().catch(() => {});
+      animate(video, [{ opacity: 0, transform: 'scale(1.03)' }, { opacity: 1, transform: 'none' }], { duration: 700 });
+    } else if (viewer.state === 'idle' || viewer.state === 'ended') video.srcObject = null;
+    // Beim Wiederverbinden bleibt das letzte Bild unscharf stehen
+    paint();
+    wake();
   });
-  onEvent('viewer:share', repaint);
+  onEvent('viewer:audio', (s) => {
+    audio.srcObject = s;
+    if (s) audio.play().catch(() => toast(t('session.autoplayMuted'), { icon: 'VolumeX', action: { label: t('session.unmute'), run: () => audio.play() } }));
+  });
+  onEvent('viewer:share', paint);
   onEvent('viewer:participants', () => {
-    paintTop();
     paintDock();
     paintPanel();
     paintCursors();
   });
   onEvent('viewer:cursors', paintCursors);
-  onEvent('viewer:control', () => {
-    if (viewer.controlling) {
+  onEvent('viewer:shape', paintPointer);
+  onEvent('viewer:control', ({ changed }) => {
+    const on = viewer.controlling;
+    el.classList.toggle('controlling', on);
+    if (changed && on) {
+      closeMenu();
       sound('control');
-      toast(t('session.controlToast'), { type: 'ok', icon: 'Gamepad2' });
+      tip([t('session.controlToast')]);
       stage.focus({ preventScroll: true });
+      if (game) capture();
     }
-    el.classList.toggle('controlling', viewer.controlling);
-    paintTop();
+    if (changed && !on) {
+      meta = false;
+      scans.clear();
+      if (captured()) document.exitPointerLock();
+      if (viewer.state === 'live') tip([t('session.controlEnd')]);
+    }
+    paintPointer();
     paintDock();
+    wake();
   });
   onEvent('viewer:notice', (key) => toast(t(key), { type: 'warn' }));
-  onEvent('viewer:react', floatReaction);
+  onEvent('viewer:react', (r) => floatReaction(reacts, r));
   onEvent('viewer:chat', (m) => {
-    if (!m) return;
-    const visible = !panel.hidden && tab === 'chat';
-    if (m.from !== net.id && !visible) {
-      unread++;
-      sound('chat');
-      toast(`${m.name}: ${m.text.slice(0, 80)}`, { icon: 'MessageCircle', action: { label: t('common.open'), run: () => openPanel('chat') } });
-      paintDock();
-    }
+    if (!m || m.from === viewer.id || (!panel.hidden && tab === 'chat')) return;
+    unread++;
+    sound('chat');
+    toast(`${m.name}: ${m.text.slice(0, 80)}`, { icon: 'MessageCircle', action: { label: t('common.open'), run: () => { if (el.hidden) emit('nav', { to: 'session' }); if (panel.hidden || tab !== 'chat') openPanel('chat'); } } });
+    paintDock();
   });
   onEvent('viewer:stats', () => {
+    if (el.hidden) return;
     paintHud();
-    const sub = top.querySelector('.sub');
-    if (sub) sub.textContent = statusText();
+    setText(subText, statusText());
   });
   onEvent('settings', ({ key }) => {
     if (key === 'remoteCursors') paintCursors();
-    if (key === 'diagnostics') {
-      hud.hidden = !cfg.settings.diagnostics;
-      paintHud();
-    }
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && el.classList.contains('immersive') && !viewer.controlling) toggleFullscreen();
-  });
-  document.addEventListener('click', closePopovers);
-  onEvent('lang', () => {
-    const next = makeTabs();
-    tabs.replaceWith(next);
-    tabs = next;
-    panelHead.lastChild.replaceWith(closeBtn());
-    stage.setAttribute('aria-label', t('session.stage'));
-    repaint();
-    paintHud();
+    if (key === 'diagnostics') paintHud();
   });
 
-  repaint();
-  return el;
+  function open(from) {
+    if (!el.hidden) return;
+    el.hidden = false;
+    lock();
+    fit();
+    reveal(el, from);
+    paint();
+    wake();
+    stage.focus({ preventScroll: true });
+  }
+  async function close(to) {
+    if (el.hidden || el.dataset.closing) return;
+    if (viewer.controlling) viewer.releaseControl();
+    setFull(false);
+    el.dataset.closing = '1';
+    await reveal(el, to, { close: true });
+    delete el.dataset.closing;
+    el.getAnimations().forEach((a) => a.cancel());
+    el.hidden = true;
+    lock();
+  }
+  paint();
+  return { el, open, close, get isOpen() { return !el.hidden; } };
 }

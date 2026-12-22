@@ -3,6 +3,11 @@
 //! enigo lebt auf einem eigenen Thread (nicht überall `Send`), Befehle kommen
 //! per Channel. Ein globaler Kill-Switch (`enabled`) blockt jede Injection
 //! unabhängig vom Frontend – Strg+Shift+X schaltet ihn direkt in Rust ab.
+//!
+//! Ferngesteuerte Eingaben erreichen nie das Screen-Clean-Fenster selbst: sonst
+//! könnte sich ein Zuschauer Rechte geben oder andere hereinlassen.
+
+use crate::native;
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::Deserialize;
@@ -24,9 +29,14 @@ pub struct Rect {
 #[serde(tag = "k", rename_all = "lowercase")]
 pub enum InputEvent {
     Move { x: f64, y: f64 },
+    /// Relative Bewegung in Pixeln (eingefangene Maus, Spiele)
+    Rel { dx: f64, dy: f64 },
     Btn { b: u8, down: bool },
-    Wheel { dx: i32, dy: i32 },
+    /// In Rasten, auch Bruchteile; positiv = nach unten / rechts
+    Wheel { dx: f64, dy: f64 },
     Key { key: String, down: bool, #[serde(default)] m: [bool; 4] },
+    /// Physische Taste (`KeyboardEvent.code`) für Spiele
+    Scan { c: String, down: bool },
     Mods { m: [bool; 4] },
     Text { s: String },
     Combo { keys: Vec<String> },
@@ -40,8 +50,17 @@ enum Cmd {
 
 pub struct InputState {
     tx: Mutex<Sender<Cmd>>,
-    enabled: AtomicBool,
+    pub enabled: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+}
+
+/// Was gerade gedrückt ist – damit beim Entzug nichts hängen bleibt.
+#[derive(Default)]
+struct Held {
+    mods: [bool; 4],
+    buttons: [bool; 5],
+    keys: Vec<Key>,
+    scans: Vec<String>,
 }
 
 const MODS: [Key; 4] = [Key::Control, Key::Shift, Key::Alt, Key::Meta];
@@ -56,8 +75,7 @@ impl InputState {
             .spawn(move || {
                 let mut enigo: Option<Enigo> = None;
                 let mut target = Rect { x: 0, y: 0, w: 1920, h: 1080 };
-                let mut mods = [false; 4];
-                let mut buttons = [false; 5];
+                let mut held = Held::default();
                 // Alles abholen, was schon wartet, und Mausbewegungen zusammenfassen:
                 // bei Rückstau zählt nur die letzte Position (weniger Latenz).
                 while let Ok(first) = rx.recv() {
@@ -81,10 +99,10 @@ impl InputState {
                         let en = enigo.as_mut().unwrap();
                         let res = match cmd {
                             Cmd::ReleaseAll => {
-                                release_all(en, &mut mods, &mut buttons);
+                                release_all(en, &mut held);
                                 Ok(())
                             }
-                            Cmd::Event(ev) => apply(en, ev, &target, &mut mods, &mut buttons),
+                            Cmd::Event(ev) => apply(en, ev, &target, &mut held),
                             Cmd::Target(_) => unreachable!(),
                         };
                         if let Err(e) = res {
@@ -97,7 +115,7 @@ impl InputState {
                 }
             })
             .expect("input thread");
-        Self { tx: Mutex::new(tx), enabled: AtomicBool::new(false), last_error }
+        Self { tx: Mutex::new(tx), enabled: Arc::new(AtomicBool::new(false)), last_error }
     }
 
     fn send(&self, cmd: Cmd) {
@@ -130,47 +148,83 @@ fn apply(
     en: &mut Enigo,
     ev: InputEvent,
     t: &Rect,
-    mods: &mut [bool; 4],
-    buttons: &mut [bool; 5],
+    held: &mut Held,
 ) -> enigo::InputResult<()> {
+    // Loslassen geht immer durch, Drücken nie auf der eigenen Oberfläche
+    let blocked = match &ev {
+        InputEvent::Btn { down: true, .. } | InputEvent::Wheel { .. } => native::over_own_window(),
+        InputEvent::Key { down: true, .. } | InputEvent::Scan { down: true, .. } | InputEvent::Text { .. } => native::own_window_focused(),
+        _ => false,
+    };
+    if blocked {
+        return Ok(());
+    }
     match ev {
+        InputEvent::Rel { dx, dy } => {
+            if !dx.is_finite() || !dy.is_finite() {
+                return Ok(());
+            }
+            en.move_mouse(dx.clamp(-4000.0, 4000.0).round() as i32, dy.clamp(-4000.0, 4000.0).round() as i32, Coordinate::Rel)
+        }
         InputEvent::Move { x, y } => {
             if !x.is_finite() || !y.is_finite() {
                 return Ok(());
             }
             let px = t.x + (x.clamp(0.0, 1.0) * (t.w - 1).max(0) as f64).round() as i32;
             let py = t.y + (y.clamp(0.0, 1.0) * (t.h - 1).max(0) as f64).round() as i32;
+            native::LAST_X.store(px, Ordering::Relaxed);
+            native::LAST_Y.store(py, Ordering::Relaxed);
             en.move_mouse(px, py, Coordinate::Abs)
         }
         InputEvent::Btn { b, down } => {
             let Some(btn) = button(b) else { return Ok(()) };
-            buttons[b as usize] = down;
+            held.buttons[b as usize] = down;
             en.button(btn, dir(down))
         }
         InputEvent::Wheel { dx, dy } => {
-            if dy != 0 {
-                en.scroll(dy.clamp(-20, 20), Axis::Vertical)?;
+            if !dx.is_finite() || !dy.is_finite() || native::wheel(dx, dy) {
+                return Ok(());
             }
-            if dx != 0 {
-                en.scroll(dx.clamp(-20, 20), Axis::Horizontal)?;
+            let (x, y) = (dx.clamp(-20.0, 20.0).round() as i32, dy.clamp(-20.0, 20.0).round() as i32);
+            if y != 0 {
+                en.scroll(y, Axis::Vertical)?;
+            }
+            if x != 0 {
+                en.scroll(x, Axis::Horizontal)?;
             }
             Ok(())
         }
-        InputEvent::Mods { m } => sync_mods(en, mods, m),
+        InputEvent::Mods { m } => sync_mods(en, &mut held.mods, m),
         InputEvent::Key { key, down, m } => {
             let Some(k) = parse_key(&key) else { return Ok(()) };
-            sync_mods(en, mods, m)?;
+            sync_mods(en, &mut held.mods, m)?;
+            if down {
+                if !held.keys.contains(&k) {
+                    held.keys.push(k);
+                }
+            } else {
+                held.keys.retain(|x| *x != k);
+            }
             en.key(k, dir(down))
+        }
+        InputEvent::Scan { c, down } => {
+            if native::key_scan(&c, down) {
+                held.scans.retain(|x| *x != c);
+                if down {
+                    held.scans.push(c);
+                }
+            }
+            Ok(())
         }
         InputEvent::Text { s } => {
             // Text kommt ohne Modifier (z. B. AltGr-Zeichen) – sonst würde Strg+Alt mitgehen.
-            sync_mods(en, mods, [false; 4])?;
+            sync_mods(en, &mut held.mods, [false; 4])?;
             let s: String = s.chars().take(64).collect();
             en.text(&s)
         }
         InputEvent::Combo { keys } => {
             let keys: Vec<Key> = keys.iter().take(5).filter_map(|k| parse_key(k)).collect();
-            sync_mods(en, mods, [false; 4])?;
+            sync_mods(en, &mut held.mods, [false; 4])?;
             for k in &keys {
                 en.key(*k, Direction::Press)?;
             }
@@ -192,9 +246,15 @@ fn sync_mods(en: &mut Enigo, held: &mut [bool; 4], want: [bool; 4]) -> enigo::In
     Ok(())
 }
 
-fn release_all(en: &mut Enigo, mods: &mut [bool; 4], buttons: &mut [bool; 5]) {
-    let _ = sync_mods(en, mods, [false; 4]);
-    for (i, held) in buttons.iter_mut().enumerate() {
+fn release_all(en: &mut Enigo, h: &mut Held) {
+    for k in h.keys.drain(..) {
+        let _ = en.key(k, Direction::Release);
+    }
+    for c in h.scans.drain(..) {
+        native::key_scan(&c, false);
+    }
+    let _ = sync_mods(en, &mut h.mods, [false; 4]);
+    for (i, held) in h.buttons.iter_mut().enumerate() {
         if *held {
             if let Some(b) = button(i as u8) {
                 let _ = en.button(b, Direction::Release);
@@ -338,6 +398,8 @@ mod tests {
         assert!(matches!(ev, InputEvent::Key { down: true, m: [true, false, false, false], .. }));
         let ev: InputEvent = serde_json::from_str(r#"{"k":"move","x":0.5,"y":1.0}"#).unwrap();
         assert!(matches!(ev, InputEvent::Move { .. }));
+        assert!(serde_json::from_str::<InputEvent>(r#"{"k":"wheel","dx":0,"dy":-0.25}"#).is_ok());
+        assert!(serde_json::from_str::<InputEvent>(r#"{"k":"scan","c":"KeyW","down":true}"#).is_ok());
         assert!(serde_json::from_str::<InputEvent>(r#"{"k":"exec","cmd":"x"}"#).is_err());
     }
 }

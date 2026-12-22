@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-input-enable"
+description = "Enables the input_enable command without any pre-configured scope."
+commands.allow = ["input_enable"]
+
+[[permission]]
+identifier = "deny-input-enable"
+description = "Denies the input_enable command without any pre-configured scope."
+commands.deny = ["input_enable"]

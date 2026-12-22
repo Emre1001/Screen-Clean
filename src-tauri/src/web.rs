@@ -71,20 +71,20 @@ impl Ctx {
 }
 
 fn token() -> String {
-    let mut b = [0u8; 16];
-    #[cfg(unix)]
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
-    if b == [0; 16] {
-        // RandomState ist pro Prozess zufällig geseedet
-        use std::hash::BuildHasher;
-        let s = std::collections::hash_map::RandomState::new();
-        b[..8].copy_from_slice(&s.hash_one(std::time::SystemTime::now()).to_le_bytes());
-        b[8..].copy_from_slice(&s.hash_one(std::process::id()).to_le_bytes());
-    }
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("Zufallszahlen des Systems");
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+/// Vergleich ohne frühen Abbruch – die Dauer verrät nichts über den Token.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Gleiche Regeln wie in der App (tauri.conf.json).
+const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src 'self' wss: ws:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const MAX_LINE: u64 = 8 * 1024;
+const MAX_HEADERS: usize = 64;
 
 /// Öffnet die UI bevorzugt als Chromium-App-Fenster, sonst im Standard-Browser.
 fn open_browser(app: &AppHandle, url: &str) {
@@ -130,7 +130,7 @@ pub fn web_start(app: AppHandle, state: tauri::State<Web>) -> Result<(), String>
         None
     };
     let clients: Arc<Mutex<Vec<TcpStream>>> = Default::default();
-    for ev in ["lan:peer", "app:stop"] {
+    for ev in ["lan:peer", "app:stop", "app:quit", "cursor:shape", "cursor:pos", "sys:key", "update:progress"] {
         let c = clients.clone();
         app.listen_any(ev, move |e| broadcast(&c, ev, e.payload()));
     }
@@ -175,7 +175,7 @@ fn respond(s: &mut TcpStream, code: u16, mime: &str, body: &[u8], cors: Option<&
         404 => "Not Found",
         _ => "Method Not Allowed",
     };
-    let mut head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nCache-Control: no-store\r\n", body.len());
+    let mut head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {CSP}\r\n", body.len());
     if let Some(o) = cors {
         head.push_str(&format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Headers: content-type, x-token, x-boot\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"));
     }
@@ -196,7 +196,7 @@ fn handle(ctx: &Ctx, mut s: TcpStream) -> std::io::Result<()> {
 /// Eine Anfrage beantworten. `false` = Verbindung nicht weiter lesen.
 fn request(ctx: &Ctx, r: &mut BufReader<TcpStream>, s: &mut TcpStream) -> std::io::Result<bool> {
     let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+    if r.by_ref().take(MAX_LINE).read_line(&mut line)? == 0 {
         return Ok(false);
     }
     let mut parts = line.split_whitespace();
@@ -205,15 +205,23 @@ fn request(ctx: &Ctx, r: &mut BufReader<TcpStream>, s: &mut TcpStream) -> std::i
     let mut headers = HashMap::new();
     loop {
         let mut h = String::new();
-        if r.read_line(&mut h)? == 0 || h.trim_end().is_empty() {
+        if r.by_ref().take(MAX_LINE).read_line(&mut h)? == 0 || h.trim_end().is_empty() {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
+            if headers.len() >= MAX_HEADERS {
+                return Ok(false);
+            }
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
 
+    // Schutz vor DNS-Rebinding: nur Anfragen, die wirklich 127.0.0.1 meinen
+    if headers.get("host").map(String::as_str) != ctx.own.strip_prefix("http://") {
+        respond(s, 403, "text/plain", b"forbidden", None)?;
+        return Ok(false);
+    }
     let origin = headers.get("origin").map(String::as_str);
     if origin.is_some_and(|o| !ctx.origins.iter().any(|x| x == o)) {
         respond(s, 403, "text/plain", b"forbidden", None)?;
@@ -222,14 +230,14 @@ fn request(ctx: &Ctx, r: &mut BufReader<TcpStream>, s: &mut TcpStream) -> std::i
     if method == "OPTIONS" {
         return respond(s, 204, "text/plain", b"", origin).map(|()| true);
     }
-    let authed = headers.get("x-token") == Some(&ctx.token)
-        || query.split('&').any(|kv| kv.strip_prefix("token=") == Some(ctx.token.as_str()));
+    let authed = headers.get("x-token").is_some_and(|t| same(t, &ctx.token))
+        || query.split('&').any(|kv| kv.strip_prefix("token=").is_some_and(|t| same(t, &ctx.token)));
 
     // Einmal-Token aus der URL gegen den Sitzungs-Token tauschen
     if path == "/session" && method == "POST" {
         let boot = headers.get("x-boot").cloned().unwrap_or_default();
         let mut list = ctx.boot.lock().unwrap();
-        let Some(i) = list.iter().position(|b| *b == boot) else {
+        let Some(i) = list.iter().position(|b| same(b, &boot)) else {
             return respond(s, 403, "text/plain", b"forbidden", origin).map(|()| true);
         };
         list.remove(i);

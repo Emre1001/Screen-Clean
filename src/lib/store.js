@@ -1,20 +1,25 @@
 // App-Zustand: persistente Konfiguration + Event-Bus + System-Protokoll.
 import { call } from './bridge.js';
+import { newIdentity } from './crypto.js';
+import { PALETTE } from './safe.js';
 
 export const REPO = 'https://github.com/Emre1001/Screen-Clean';
 
-// Ruhige, gut unterscheidbare Cursor-Farben (keine Neon-Töne)
-export const PALETTE = ['#3e63dd', '#e5484d', '#30a46c', '#f76b15', '#8e4ec6', '#12a594', '#d6409f', '#ffb224', '#0090ff', '#978365'];
+export { PALETTE } from './safe.js';
 
 export const DEFAULT_SETTINGS = {
   theme: 'system', // system | light | dark
+  motion: 'full', // full | soft | off
+  clipboard: true, // Kopieren/Einfügen über die Fernsteuerung
   audio: true,
   remoteCursors: true,
   shareCursors: true, // Host: Zuschauer-Cursor überhaupt zeigen
   cursorNames: 'full', // full | initial | off – was Zuschauer an fremden Cursorn sehen
   showLog: false,
   diagnostics: false,
+  previewLive: true, // eigene Vorschau beim Teilen
   sounds: true,
+  latency: 'low', // low | smooth – Puffer beim Zuschauen
   quality: 'auto', // auto | gaming | text | saver | manual
   manual: { fps: 60, height: 1080, bitrate: 12 },
   codec: 'auto',
@@ -28,17 +33,21 @@ export const DEFAULT_SETTINGS = {
   autostart: false,
   compat: false,
   signaling: '',
+  turnUrl: '',
+  turnUser: '',
+  turnPass: '',
+  autoUpdate: true,
 };
 
 const DEFAULTS = () => ({
-  version: 1,
+  version: 2,
   setupDone: false,
   profile: { name: '', color: PALETTE[0] },
   code: '',
-  clientId: crypto.randomUUID(),
+  identity: null, // { jwk, pub } – Geräteschlüssel
   settings: { ...DEFAULT_SETTINGS },
-  friends: [], // { code, name, trusted, added }
-  history: [], // { code, name, at }
+  friends: [], // { code, name, key, trusted, added } – key: Geräteschlüssel, beim ersten Treffen gemerkt
+  history: [], // { code, name, key, at }
 });
 
 export let cfg = DEFAULTS();
@@ -81,6 +90,11 @@ export async function loadConfig() {
       history: Array.isArray(saved.history) ? saved.history : [],
     };
   }
+  delete cfg.clientId;
+  if (!cfg.identity?.jwk || !cfg.identity?.pub) {
+    cfg.identity = await newIdentity();
+    save();
+  }
   return cfg;
 }
 
@@ -104,11 +118,13 @@ export function setProfile(p) {
 
 // --- Freunde & Verlauf -----------------------------------------------------
 export const findFriend = (code) => cfg.friends.find((f) => f.code === code);
+/** Wer beitritt, zählt nur mit passendem Schlüssel als Freund – ein Code lässt sich fälschen. */
+export const friendByKey = (key) => (key ? cfg.friends.find((f) => f.key === key) : undefined);
 
 export function upsertFriend(code, name, patch = {}) {
-  const f = findFriend(code);
-  if (f) Object.assign(f, { name: name || f.name }, patch);
-  else cfg.friends.unshift({ code, name: name || code, trusted: false, added: Date.now(), ...patch });
+  const f = friendByKey(patch.key) || findFriend(code);
+  if (f) Object.assign(f, { name: name || f.name, code: code || f.code }, patch);
+  else cfg.friends.unshift({ code, name: name || code, key: '', trusted: false, added: Date.now(), ...patch });
   save();
   emit('friends');
 }
@@ -119,8 +135,20 @@ export function removeFriend(code) {
   emit('friends');
 }
 
-export function addHistory(code, name) {
-  cfg.history = [{ code, name, at: Date.now() }, ...cfg.history.filter((h) => h.code !== code)].slice(0, 20);
+/** Bekannter Schlüssel zu einem Code: vom Freund, sonst aus dem Verlauf. */
+export const knownKey = (code) => findFriend(code)?.key || cfg.history.find((h) => h.code === code)?.key || '';
+
+export function forgetKey(code) {
+  const f = findFriend(code);
+  if (f) Object.assign(f, { key: '', trusted: false });
+  cfg.history = cfg.history.filter((h) => h.code !== code);
+  save();
+  emit('friends');
+  emit('history');
+}
+
+export function addHistory(code, name, key) {
+  cfg.history = [{ code, name, key, at: Date.now() }, ...cfg.history.filter((h) => h.code !== code)].slice(0, 20);
   save();
   emit('history');
 }
@@ -133,47 +161,4 @@ export function log(msg, level = 'info', { fromRust = false } = {}) {
   if (level === 'error') console.error('[sc]', msg);
   if (!fromRust) call('log_write', { level, msg: String(msg) }).catch(() => {});
   emit('log');
-}
-
-// --- Erscheinungsbild ------------------------------------------------------
-const darkMq = matchMedia('(prefers-color-scheme: dark)');
-
-/**
- * Hell/Dunkel anwenden. `origin` = Mittelpunkt des geklickten Bedienelements:
- * dann wächst das neue Theme als Kreis von dort aus über den Bildschirm.
- */
-export function applyTheme(origin) {
-  const pref = cfg.settings.theme;
-  const root = document.documentElement;
-  const next = pref === 'dark' || (pref === 'system' && darkMq.matches) ? 'dark' : 'light';
-  try {
-    localStorage.setItem('theme', pref); // für das Vor-Zeichnen-Skript in index.html
-  } catch {
-    /* Speicher gesperrt – Theme gilt trotzdem */
-  }
-  if (root.dataset.theme === next) return;
-  const set = () => (root.dataset.theme = next);
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches || !document.startViewTransition) return set();
-  root.classList.add('theme-switching');
-  if (origin) root.classList.add('theme-reveal');
-  const vt = document.startViewTransition(set);
-  if (origin) {
-    const { x, y } = origin;
-    const r = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
-    vt.ready.then(() => root.animate(
-      { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${r}px at ${x}px ${y}px)`] },
-      { duration: 700, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', pseudoElement: '::view-transition-new(root)' },
-    ));
-  }
-  const done = () => root.classList.remove('theme-switching', 'theme-reveal');
-  vt.finished.finally(done);
-  setTimeout(done, 1500); // falls der Übergang hängt (z. B. Fenster verdeckt): Übergänge nie dauerhaft einfrieren
-}
-darkMq.addEventListener('change', () => cfg.settings.theme === 'system' && applyTheme());
-
-/** Mittelpunkt eines Elements – Ursprung für den Kreis-Übergang. */
-export function originOf(el) {
-  if (!el?.getBoundingClientRect) return undefined;
-  const r = el.getBoundingClientRect();
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
 }

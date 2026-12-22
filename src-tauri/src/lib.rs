@@ -2,6 +2,7 @@ mod config;
 mod discovery;
 mod input;
 mod log;
+mod native;
 mod update;
 mod web;
 
@@ -20,6 +21,43 @@ use tauri_plugin_window_state::StateFlags;
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 pub(crate) static READY: AtomicBool = AtomicBool::new(false);
 static START_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Argumente für WebView2 – für beide Fenster gleich (sonst verweigert WebView2
+/// das zweite). Ohne sie bremst Windows die Oberfläche aus, sobald sie verdeckt
+/// oder minimiert ist: genau dann, wenn man teilt. Die ersten drei `ms…`-Einträge
+/// sind der Standard von Tauri. Lokale Adressen statt mDNS-Namen: sonst finden
+/// sich zwei Geräte im selben Netz oft nicht direkt (die Kandidaten reisen verschlüsselt).
+fn browser_args() -> String {
+    let mut a = String::from(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,WebRtcHideLocalIpsWithMdns,CalculateNativeWinOcclusion \
+         --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows \
+         --autoplay-policy=no-user-gesture-required",
+    );
+    if config::read().pointer("/settings/compat").and_then(|v| v.as_bool()) == Some(true) {
+        a.push_str(" --disable-gpu --disable-gpu-compositing");
+    }
+    if let (true, Ok(extra)) = (cfg!(debug_assertions), std::env::var("SCREENCLEAN_BROWSER_ARGS")) {
+        a.push(' ');
+        a.push_str(&extra);
+    }
+    a
+}
+
+/// Nur Entwicklung: eigener Ordner je Instanz, damit zwei Apps auf einem PC laufen.
+pub(crate) fn dev_dir() -> Option<std::path::PathBuf> {
+    if cfg!(debug_assertions) { std::env::var_os("SCREENCLEAN_DIR").map(Into::into) } else { None }
+}
+
+fn main_window(app: &tauri::App) -> tauri::Result<tauri::WebviewWindow> {
+    let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window config");
+    let mut b = WebviewWindowBuilder::from_config(app.handle(), conf)?.additional_browser_args(&browser_args());
+    if let Some(d) = dev_dir() {
+        b = b.data_directory(d.join("webview"));
+    }
+    let w = b.build()?;
+    native::remember_main(&w);
+    Ok(w)
+}
 
 fn show_main(app: &AppHandle) {
     let web = app.state::<web::Web>();
@@ -127,7 +165,12 @@ fn list_monitors(app: AppHandle) -> Vec<MonitorInfo> {
 async fn overlay_show(app: AppHandle, rect: input::Rect) -> Result<bool, String> {
     let win = match app.get_webview_window("overlay") {
         Some(w) => w,
-        None => WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()))
+        None => {
+            let mut b = WebviewWindowBuilder::new(&app, "overlay", WebviewUrl::App("overlay.html".into()));
+            if let Some(d) = dev_dir() {
+                b = b.data_directory(d.join("webview"));
+            }
+            b.additional_browser_args(&browser_args())
             .title("Screen-Clean Overlay")
             .transparent(true)
             .decorations(false)
@@ -140,7 +183,8 @@ async fn overlay_show(app: AppHandle, rect: input::Rect) -> Result<bool, String>
             .content_protected(true)
             .visible(false)
             .build()
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| e.to_string())?
+        }
     };
     win.set_position(tauri::PhysicalPosition::new(rect.x, rect.y)).map_err(|e| e.to_string())?;
     win.set_size(tauri::PhysicalSize::new(rect.w as u32, rect.h as u32)).map_err(|e| e.to_string())?;
@@ -150,10 +194,12 @@ async fn overlay_show(app: AppHandle, rect: input::Rect) -> Result<bool, String>
     Ok(!cfg!(windows))
 }
 
+/// Overlay ganz schließen, nicht nur verstecken: spart ein WebView im Speicher,
+/// und Vollbild-Spiele behalten ihren direkten Bildweg.
 #[tauri::command]
 fn overlay_hide(app: AppHandle) {
     if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.hide();
+        let _ = w.destroy();
     }
 }
 
@@ -237,11 +283,16 @@ pub(crate) fn dispatch(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, St
         "log_open" => json!(log::log_open(app.clone())?),
         "update_check" => tauri::async_runtime::block_on(update::update_check(app.clone()))?,
         "update_install" => json!(tauri::async_runtime::block_on(update::update_install(app.clone()))?),
+        "clip_read" => json!(native::clip_read()),
+        "clip_write" => json!(native::clip_write(de(a, "text")?)?),
+        "keys_grab" => json!(native::keys_grab(app.clone(), de(a, "on")?)),
         "tray_labels" => json!(tray_labels(app.clone(), de(a, "show")?, de(a, "stop")?, de(a, "quit")?)),
         "emit_to" => {
-            let target: String = de(a, "target")?;
             let event: String = de(a, "event")?;
-            json!(app.emit_to(target.as_str(), &event, a.get("payload").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?)
+            if !matches!(event.as_str(), "overlay:state" | "overlay:react") {
+                return Err("nicht erlaubt".into());
+            }
+            json!(app.emit_to("overlay", &event, a.get("payload").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?)
         }
         _ => return Err(format!("unbekannter Befehl: {cmd}")),
     })
@@ -253,8 +304,6 @@ fn apply_compat_mode() {
     if cfg.pointer("/settings/compat").and_then(|v| v.as_bool()) != Some(true) {
         return;
     }
-    #[cfg(windows)]
-    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu --disable-gpu-compositing");
     #[cfg(target_os = "linux")]
     {
         std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
@@ -331,8 +380,11 @@ pub fn run() {
     apply_compat_mode();
     START_HIDDEN.store(std::env::args().any(|a| a == "--minimized"), Ordering::SeqCst);
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
+    let mut builder = tauri::Builder::default();
+    if dev_dir().is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)));
+    }
+    builder
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -369,9 +421,11 @@ pub fn run() {
                 }
             }
             app.state::<discovery::Discovery>().start(app.handle().clone());
+            native::watch_cursor(app.handle().clone(), app.state::<input::InputState>().enabled.clone());
             build_tray(app)?;
+            let _win = main_window(app)?;
             #[cfg(target_os = "linux")]
-            enable_linux_media(&app.get_webview_window("main").expect("main window"));
+            enable_linux_media(&_win);
             // Sicherheitsnetz: meldet sich die Oberfläche nicht, trotzdem anzeigen
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -422,6 +476,9 @@ pub fn run() {
             update::update_install,
             tray_labels,
             web::web_start,
+            native::clip_read,
+            native::clip_write,
+            native::keys_grab,
         ])
         .run(tauri::generate_context!())
         .expect("Screen-Clean konnte nicht starten");

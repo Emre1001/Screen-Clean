@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-keys-grab"
+description = "Enables the keys_grab command without any pre-configured scope."
+commands.allow = ["keys_grab"]
+
+[[permission]]
+identifier = "deny-keys-grab"
+description = "Denies the keys_grab command without any pre-configured scope."
+commands.deny = ["keys_grab"]
