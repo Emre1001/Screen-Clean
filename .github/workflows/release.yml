@@ -66,3 +66,23 @@ jobs:
         with:
           name: latest-json
           path: latest.json
+
+  # Nur bei einem Tag, und nur wenn alle Systeme gebaut sind: Release veröffentlichen
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, manifest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -e '.platforms["windows-x86_64"] and .platforms["linux-x86_64"]' art/latest-json/latest.json
+          mapfile -t files < <(find art -type f)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --latest --title "Screen-Clean ${GITHUB_REF_NAME#v}" --notes-file .github/release-notes.md

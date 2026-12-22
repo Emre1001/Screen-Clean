@@ -281,14 +281,9 @@ npm run website               # Website lokal (http://localhost:4173)
 <br/>
 
 1. Version in `package.json`, `src-tauri/tauri.conf.json` und `src-tauri/Cargo.toml` erhöhen.
-2. Commit, dann Tag pushen: `git tag v0.2.0 && git push origin v0.2.0`.
-3. Der Workflow *Release* baut `.exe`, `.deb`, `.AppImage`, die Signaturen und `latest.json` (Secret `TAURI_SIGNING_PRIVATE_KEY` muss gesetzt sein).
-4. Artefakte laden und als Release veröffentlichen – kein Entwurf, sonst findet die App das Update nicht:
-
-```bash
-gh run download <run-id> --dir art
-gh release create v0.2.0 art/*/*/*.exe art/*/*/*.exe.sig art/*/*/*.deb art/*/*/*.AppImage art/*/*/*.AppImage.sig art/latest-json/latest.json
-```
+2. Neuerungen in `.github/release-notes.md` eintragen.
+3. Commit, dann Tag pushen: `git tag v0.2.0 && git push origin v0.2.0`.
+4. Der Workflow *Release* baut und signiert `.exe`, `.deb` und `.AppImage`, erzeugt `latest.json` und veröffentlicht alles (Secret `TAURI_SIGNING_PRIVATE_KEY` muss gesetzt sein).
 </details>
 
 Mit `npm run dev` läuft die Oberfläche auch im normalen Browser. Zwei Browser-Profile auf `localhost:1420` reichen, um Verbindung, Chat und Stream auszuprobieren.
